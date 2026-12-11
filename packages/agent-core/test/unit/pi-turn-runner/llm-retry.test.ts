@@ -1238,6 +1238,45 @@ describe('withLLMRetry', () => {
     expect(observed).toEqual([]);
   });
 
+  it.each([
+    ['OpenCode Go: connection lost mid-reply (unexpected EOF)', 'network'],
+    ['OpenCode Go: connection lost mid-reply (The operation timed out.)', 'timeout'],
+  ])(
+    'recovers an OpenCode Go mid-reply disconnect after visible output: %s',
+    async (message, reason) => {
+      let attempts = 0;
+      const observed: LLMRetryEvent[] = [];
+      const attributed = formatByokErrorAttribution({
+        errorCode: LLM_ERROR_CODES.LLM_UPSTREAM_ERROR,
+        providerId: 'custom_provider:opencode-go',
+        detail: message,
+      });
+      const inner = (async () => {
+        attempts += 1;
+        return attempts === 1 ? errorStream(attributed, 'partial') : successStream('recovered');
+      }) as StreamFn;
+      const wrapped = withLLMRetry(
+        inner,
+        retryOptions({
+          recoverPartialStream: true,
+          observer: (event: LLMRetryEvent) => observed.push(event),
+        }),
+      );
+
+      const result = await wrapped(fakeModel('custom_provider:opencode-go'), CONTEXT, {});
+      const events = await collectEvents(result);
+
+      expect(attempts).toBe(2);
+      expect(events.at(-1)?.type).toBe('done');
+      expect(events.some((event) => event.type === 'error')).toBe(false);
+      expect((await result.result()).stopReason).toBe('stop');
+      expect(observed).toMatchObject([
+        { status: 'waiting', retryAttempt: 1, requestAttempt: 2, error: { reason } },
+        { status: 'recovered', retryAttempt: 1, requestAttempt: 2 },
+      ]);
+    },
+  );
+
   it('retries a BYOK provider stream that ended without any message event', async () => {
     let attempts = 0;
     const observed: LLMRetryEvent[] = [];
